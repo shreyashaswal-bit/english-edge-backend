@@ -1,0 +1,23 @@
+{
+  "name": "english-edge-b2-media-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "English Edge authenticated Backblaze B2 S3-compatible media storage backend (preserves Supabase Auth, PostgreSQL, fallback storage, and YouTube)",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test tests/b2_integration.test.mjs tests/ai_vault.test.mjs",
+    "check": "node --check src/server.js && node --check src/app.js && node --check src/services/b2StorageService.js && node --check src/services/supabaseAuthService.js && node --check src/services/migrationService.js && node --check src/services/aiKeyVaultService.js && node --check src/services/uploadSecurityService.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.758.0",
+    "@aws-sdk/s3-request-presigner": "^3.758.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "multer": "^2.0.0"
+  }
+}
