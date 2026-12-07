@@ -66,7 +66,7 @@ export function verifyEdgeSessionToken(rawToken, secret, nowEpochSec = Math.floo
 
   const parts = token.split(".");
   if (parts.length !== 3 || parts.some((p) => !p)) {
-    return { ok: false, code: "MALFORMED_TOKEN", message: "Malformed session token." };
+    return { ok: false, status: 401, code: "MALFORMED_TOKEN", message: "Malformed session token." };
   }
 
   const [encodedHeader, encodedPayload, encodedSig] = parts;
@@ -74,7 +74,7 @@ export function verifyEdgeSessionToken(rawToken, secret, nowEpochSec = Math.floo
   const payloadBuf = base64UrlDecode(encodedPayload);
   const sigBuf = base64UrlDecode(encodedSig);
   if (!headerBuf || !payloadBuf || !sigBuf) {
-    return { ok: false, code: "MALFORMED_TOKEN", message: "Invalid base64url token encoding." };
+    return { ok: false, status: 401, code: "MALFORMED_TOKEN", message: "Invalid base64url token encoding." };
   }
 
   let headerObj;
@@ -83,11 +83,11 @@ export function verifyEdgeSessionToken(rawToken, secret, nowEpochSec = Math.floo
     headerObj = JSON.parse(headerBuf.toString("utf8"));
     payloadObj = JSON.parse(payloadBuf.toString("utf8"));
   } catch {
-    return { ok: false, code: "MALFORMED_TOKEN", message: "Unreadable session token JSON." };
+    return { ok: false, status: 401, code: "MALFORMED_TOKEN", message: "Unreadable session token JSON." };
   }
 
-  if (headerObj.alg !== "HS256" || headerObj.typ !== "JWT") {
-    return { ok: false, code: "INVALID_CLAIMS", message: "Unsupported token algorithm." };
+  if (!headerObj || typeof headerObj !== "object" || headerObj.alg !== "HS256" || headerObj.typ !== "JWT") {
+    return { ok: false, status: 401, code: "UNSUPPORTED_TOKEN_ALGORITHM", message: "Unsupported token algorithm." };
   }
 
   const expectedSig = crypto
@@ -95,11 +95,11 @@ export function verifyEdgeSessionToken(rawToken, secret, nowEpochSec = Math.floo
     .update(`${encodedHeader}.${encodedPayload}`)
     .digest();
   if (sigBuf.length !== expectedSig.length || !crypto.timingSafeEqual(sigBuf, expectedSig)) {
-    return { ok: false, code: "INVALID_SIGNATURE", message: "Invalid session token signature." };
+    return { ok: false, status: 401, code: "INVALID_SIGNATURE", message: "Invalid session token signature." };
   }
 
   if (payloadObj.iss !== "english-edge-auth") {
-    return { ok: false, code: "INVALID_CLAIMS", message: "Invalid session token issuer." };
+    return { ok: false, status: 401, code: "INVALID_CLAIMS", message: "Invalid session token issuer." };
   }
 
   const sub = String(payloadObj.sub ?? "").trim();
@@ -107,24 +107,32 @@ export function verifyEdgeSessionToken(rawToken, secret, nowEpochSec = Math.floo
   const iat = Number(payloadObj.iat);
   const exp = Number(payloadObj.exp);
   if (!sub || !Number.isFinite(iat) || !Number.isFinite(exp)) {
-    return { ok: false, code: "INVALID_CLAIMS", message: "Incomplete session token claims." };
+    return { ok: false, status: 401, code: "INVALID_CLAIMS", message: "Incomplete session token claims." };
   }
   if (!["ADMIN", "STAFF", "TEACHER", "STUDENT"].includes(role)) {
-    return { ok: false, code: "INVALID_CLAIMS", message: "Invalid session role." };
+    return { ok: false, status: 401, code: "INVALID_CLAIMS", message: "Invalid session role." };
   }
   if (nowEpochSec >= exp) {
-    return { ok: false, code: "TOKEN_EXPIRED", message: "Session token expired. Please sign in again." };
+    return { ok: false, status: 401, code: "TOKEN_EXPIRED", message: "Session token expired. Please sign in again." };
   }
   if (iat > nowEpochSec + 60) {
-    return { ok: false, code: "INVALID_CLAIMS", message: "Invalid session timestamp." };
+    return { ok: false, status: 401, code: "INVALID_CLAIMS", message: "Invalid session timestamp." };
   }
 
   return { ok: true, claims: { ...payloadObj, sub, role, iat, exp } };
 }
 
 export function extractEdgeSessionToken(req, anonKey = "") {
-  const dedicated = String(req.headers["x-edge-session"] ?? "").trim();
-  if (dedicated) return dedicated;
+  const stripBearer = (val) => {
+    const trimmed = String(val ?? "").trim();
+    if (trimmed.toLowerCase().startsWith("bearer ")) {
+      return trimmed.slice(7).trim();
+    }
+    return trimmed;
+  };
+
+  const dedicated = stripBearer(req.headers["x-edge-session"]);
+  if (dedicated && dedicated !== anonKey) return dedicated;
 
   const auth = String(req.headers.authorization ?? "").trim();
   if (auth.toLowerCase().startsWith("bearer ")) {
@@ -202,6 +210,14 @@ export class SupabaseAuthAndDataService {
   }
 
   async verifyStaffCredentials(identifier, password) {
+    if (!this.serviceRoleKey) {
+      return {
+        ok: false,
+        status: 500,
+        code: "SUPABASE_SERVICE_ROLE_KEY_NOT_CONFIGURED",
+        message: "Backend Supabase service-role key is not configured (SUPABASE_SERVICE_ROLE_KEY).",
+      };
+    }
     const cleanIdentifier = String(identifier ?? "").trim();
     const rawPassword = String(password ?? "");
     const res = await this.fetchImpl(`${this.url}/rest/v1/rpc/verify_staff_credentials`, {
@@ -216,19 +232,28 @@ export class SupabaseAuthAndDataService {
     if (!res.ok) {
       let msg = "Invalid staff credentials.";
       let status = 401;
+      let code = "INVALID_CREDENTIALS";
       let rpcMissing = res.status === 404;
       try {
         const parsed = JSON.parse(text);
         if (parsed.message) msg = parsed.message;
         if (parsed.code === "PGRST202") rpcMissing = true;
-        if (parsed.code === "42501" || msg.toLowerCase().includes("deactivated")) status = 403;
+        if (parsed.code === "42501" || msg.toLowerCase().includes("deactivated")) {
+          status = 403;
+          code = "STAFF_DEACTIVATED";
+        }
+        if (msg.toLowerCase().includes("no api key found")) {
+          status = 500;
+          code = "SUPABASE_SERVICE_ROLE_KEY_NOT_CONFIGURED";
+          msg = "Backend Supabase service-role key is invalid or missing (SUPABASE_SERVICE_ROLE_KEY).";
+        }
       } catch {
         // Generic error
       }
       if (rpcMissing) {
         return this.verifyStaffViaTableFallback(cleanIdentifier, rawPassword);
       }
-      return { ok: false, status, message: msg };
+      return { ok: false, status, code, message: msg };
     }
     const parsed = JSON.parse(text);
     const row = Array.isArray(parsed) ? parsed[0] : parsed;
@@ -251,7 +276,7 @@ export class SupabaseAuthAndDataService {
 
   async verifyStaffViaTableFallback(cleanIdentifier, rawPassword) {
     if (!cleanIdentifier || !rawPassword) {
-      return { ok: false, status: 401, message: "Invalid staff credentials." };
+      return { ok: false, status: 401, code: "INVALID_CREDENTIALS", message: "Invalid staff credentials." };
     }
     const isEmail = cleanIdentifier.includes("@");
     const filter = isEmail
@@ -262,15 +287,24 @@ export class SupabaseAuthAndDataService {
       { method: "GET", headers: this.serviceHeaders() },
     );
     if (!res.ok) {
-      return { ok: false, status: 401, message: "Invalid staff credentials." };
+      const errText = await res.text().catch(() => "");
+      if (errText.toLowerCase().includes("no api key found") || res.status === 401 || res.status === 403) {
+        return {
+          ok: false,
+          status: 500,
+          code: "SUPABASE_SERVICE_ROLE_KEY_NOT_CONFIGURED",
+          message: "Backend Supabase service-role key is invalid or missing (SUPABASE_SERVICE_ROLE_KEY).",
+        };
+      }
+      return { ok: false, status: 401, code: "STAFF_LOOKUP_FAILED", message: "Invalid staff credentials." };
     }
     const rows = await res.json();
     const row = Array.isArray(rows) ? rows[0] : null;
     if (!row?.id) {
-      return { ok: false, status: 401, message: "Invalid staff credentials." };
+      return { ok: false, status: 401, code: "INVALID_CREDENTIALS", message: "Invalid staff credentials." };
     }
     if (row.is_active !== true || !STAFF_ROLES.has(String(row.role).toUpperCase())) {
-      return { ok: false, status: 403, message: "Staff account is inactive or unauthorized." };
+      return { ok: false, status: 403, code: "STAFF_DEACTIVATED", message: "Staff account is inactive or unauthorized." };
     }
     const expectedHash = crypto
       .createHash("sha256")
@@ -278,11 +312,11 @@ export class SupabaseAuthAndDataService {
       .digest("hex");
     const storedHash = String(row.password_hash ?? "").trim().toLowerCase();
     if (!storedHash || storedHash.length !== expectedHash.length) {
-      return { ok: false, status: 401, message: "Invalid staff credentials." };
+      return { ok: false, status: 401, code: "INVALID_CREDENTIALS", message: "Invalid staff credentials." };
     }
     const match = crypto.timingSafeEqual(Buffer.from(storedHash, "utf8"), Buffer.from(expectedHash, "utf8"));
     if (!match) {
-      return { ok: false, status: 401, message: "Invalid staff credentials." };
+      return { ok: false, status: 401, code: "INVALID_CREDENTIALS", message: "Invalid staff credentials." };
     }
     return {
       ok: true,
@@ -298,7 +332,318 @@ export class SupabaseAuthAndDataService {
     };
   }
 
+  /**
+   * Validates a Supabase Auth access token server-side via GoTrue (/auth/v1/user)
+   * using SUPABASE_SERVICE_ROLE_KEY, never trusting client-supplied claims or roles,
+   * and resolves the authoritative public.staff record via:
+   *   1. public.staff.auth_user_id = authUser.id (preferred UUID mapping)
+   *   2. public.staff.id = authUser.id (UUID match)
+   *   3. Unambiguous verified email match when auth_user_id is not yet bound
+   * Fails closed with an explicit missing-mapping diagnostic if no reliable match exists.
+   */
+  async verifySupabaseAccessTokenAndResolveStaff(rawAccessToken) {
+    if (!this.serviceRoleKey) {
+      return {
+        ok: false,
+        status: 500,
+        code: "SUPABASE_SERVICE_ROLE_KEY_NOT_CONFIGURED",
+        message: "Backend Supabase service-role key is not configured (SUPABASE_SERVICE_ROLE_KEY).",
+      };
+    }
+
+    let cleanToken = String(rawAccessToken ?? "").trim();
+    if (cleanToken.toLowerCase().startsWith("bearer ")) {
+      cleanToken = cleanToken.slice(7).trim();
+    }
+    if (!cleanToken || cleanToken.length > 8192) {
+      return {
+        ok: false,
+        status: 400,
+        code: "MISSING_SUPABASE_TOKEN",
+        message: "A valid Supabase access token is required.",
+      };
+    }
+
+    let authRes;
+    let authBodyText = "";
+    try {
+      authRes = await this.fetchImpl(`${this.url}/auth/v1/user`, {
+        method: "GET",
+        headers: {
+          apikey: this.serviceRoleKey,
+          Authorization: `Bearer ${cleanToken}`,
+        },
+      });
+      authBodyText = await authRes.text();
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        code: "SUPABASE_AUTH_VERIFY_FAILED",
+        message: "Unable to verify Supabase access token against Supabase Auth.",
+      };
+    }
+
+    if (!authRes.ok) {
+      if (authBodyText.toLowerCase().includes("no api key found")) {
+        return {
+          ok: false,
+          status: 500,
+          code: "SUPABASE_SERVICE_ROLE_KEY_NOT_CONFIGURED",
+          message: "Backend Supabase service-role key is invalid or missing (SUPABASE_SERVICE_ROLE_KEY).",
+        };
+      }
+      return {
+        ok: false,
+        status: 401,
+        code: "INVALID_SUPABASE_TOKEN",
+        message: "Supabase access token is invalid, expired, or revoked.",
+      };
+    }
+
+    let authUser;
+    try {
+      authUser = JSON.parse(authBodyText);
+    } catch {
+      return {
+        ok: false,
+        status: 401,
+        code: "INVALID_SUPABASE_TOKEN",
+        message: "Supabase Auth returned an unreadable user response.",
+      };
+    }
+
+    const authUserId = String(authUser?.id ?? "").trim();
+    const aud = String(authUser?.aud ?? "").trim();
+    if (!authUserId || !/^[A-Za-z0-9_-]{4,128}$/.test(authUserId) || (aud && aud !== "authenticated")) {
+      return {
+        ok: false,
+        status: 401,
+        code: "INVALID_SUPABASE_TOKEN",
+        message: "Supabase access token does not represent an authenticated user.",
+      };
+    }
+
+    const authEmail = String(authUser?.email ?? "").trim().toLowerCase();
+    const isEmailVerified = Boolean(
+      authUser?.email_confirmed_at ||
+        authUser?.confirmed_at ||
+        authUser?.user_metadata?.email_verified === true,
+    );
+
+    const parseJsonSafe = (raw) => {
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return null;
+      }
+    };
+
+    const isServiceKeyError = (status, rawText) =>
+      String(rawText ?? "").toLowerCase().includes("no api key found") || status === 401 || status === 403;
+
+    let matchedRow = null;
+    let mappingSource = "";
+    let authUserIdColumnMissing = false;
+
+    // 1. Primary mapping: public.staff.auth_user_id == Supabase auth.users.id
+    const byAuthIdRes = await this.fetchImpl(
+      `${this.url}/rest/v1/staff?auth_user_id=eq.${encodeURIComponent(authUserId)}&select=id,auth_user_id,staff_code,full_name,email,role,department,is_active&limit=2`,
+      { method: "GET", headers: this.serviceHeaders() },
+    );
+    const byAuthIdText = await byAuthIdRes.text();
+    if (!byAuthIdRes.ok) {
+      if (isServiceKeyError(byAuthIdRes.status, byAuthIdText)) {
+        return {
+          ok: false,
+          status: 500,
+          code: "SUPABASE_SERVICE_ROLE_KEY_NOT_CONFIGURED",
+          message: "Backend Supabase service-role key is invalid or missing (SUPABASE_SERVICE_ROLE_KEY).",
+        };
+      }
+      const errObj = parseJsonSafe(byAuthIdText);
+      const errCode = String(errObj?.code ?? "");
+      const errMsg = String(errObj?.message ?? byAuthIdText).toLowerCase();
+      if (
+        byAuthIdRes.status === 400 &&
+        (errCode === "PGRST204" || errCode === "42703" || errMsg.includes("auth_user_id"))
+      ) {
+        authUserIdColumnMissing = true;
+      } else {
+        return {
+          ok: false,
+          status: 502,
+          code: "STAFF_LOOKUP_FAILED",
+          message: "Unable to query public.staff by auth_user_id.",
+        };
+      }
+    } else {
+      const rows = parseJsonSafe(byAuthIdText);
+      if (Array.isArray(rows) && rows.length > 1) {
+        return {
+          ok: false,
+          status: 409,
+          code: "AMBIGUOUS_STAFF_MAPPING",
+          message: `Multiple public.staff records are linked to auth_user_id ${authUserId}.`,
+        };
+      }
+      if (Array.isArray(rows) && rows.length === 1) {
+        matchedRow = rows[0];
+        mappingSource = "auth_user_id";
+      }
+    }
+
+    // 2. Secondary UUID mapping: public.staff.id == Supabase auth.users.id
+    if (!matchedRow) {
+      const selectCols = authUserIdColumnMissing
+        ? "id,staff_code,full_name,email,role,department,is_active"
+        : "id,auth_user_id,staff_code,full_name,email,role,department,is_active";
+      const byStaffIdRes = await this.fetchImpl(
+        `${this.url}/rest/v1/staff?id=eq.${encodeURIComponent(authUserId)}&select=${selectCols}&limit=1`,
+        { method: "GET", headers: this.serviceHeaders() },
+      );
+      const byStaffIdText = await byStaffIdRes.text();
+      if (byStaffIdRes.ok) {
+        const rows = parseJsonSafe(byStaffIdText);
+        if (Array.isArray(rows) && rows.length === 1) {
+          const candidate = rows[0];
+          const existingAuthId = String(candidate?.auth_user_id ?? "").trim();
+          if (existingAuthId && existingAuthId.toLowerCase() !== authUserId.toLowerCase()) {
+            return {
+              ok: false,
+              status: 403,
+              code: "STAFF_MAPPING_MISMATCH",
+              message: `public.staff record ${candidate.id} is linked to a different Supabase user UUID.`,
+            };
+          }
+          matchedRow = candidate;
+          mappingSource = "staff_id";
+        }
+      } else if (isServiceKeyError(byStaffIdRes.status, byStaffIdText)) {
+        return {
+          ok: false,
+          status: 500,
+          code: "SUPABASE_SERVICE_ROLE_KEY_NOT_CONFIGURED",
+          message: "Backend Supabase service-role key is invalid or missing (SUPABASE_SERVICE_ROLE_KEY).",
+        };
+      }
+    }
+
+    // 3. Secondary verified-email mapping (ONLY when verified by Supabase Auth, unambiguous, and auth_user_id is unbound)
+    if (!matchedRow && authEmail && authEmail.includes("@") && isEmailVerified) {
+      const selectCols = authUserIdColumnMissing
+        ? "id,staff_code,full_name,email,role,department,is_active"
+        : "id,auth_user_id,staff_code,full_name,email,role,department,is_active";
+      const byEmailRes = await this.fetchImpl(
+        `${this.url}/rest/v1/staff?email=ilike.${encodeURIComponent(authEmail)}&select=${selectCols}&limit=2`,
+        { method: "GET", headers: this.serviceHeaders() },
+      );
+      const byEmailText = await byEmailRes.text();
+      if (byEmailRes.ok) {
+        const rows = parseJsonSafe(byEmailText);
+        if (Array.isArray(rows) && rows.length > 1) {
+          return {
+            ok: false,
+            status: 409,
+            code: "AMBIGUOUS_STAFF_MAPPING",
+            message: "Multiple public.staff records matched this verified email. Set public.staff.auth_user_id to disambiguate.",
+          };
+        }
+        if (Array.isArray(rows) && rows.length === 1) {
+          const candidate = rows[0];
+          const existingAuthId = String(candidate?.auth_user_id ?? "").trim();
+          if (existingAuthId && existingAuthId.toLowerCase() !== authUserId.toLowerCase()) {
+            return {
+              ok: false,
+              status: 403,
+              code: "STAFF_MAPPING_MISMATCH",
+              message: `public.staff record for this email is already bound to a different Supabase Auth user.`,
+            };
+          }
+          matchedRow = candidate;
+          mappingSource = "verified_email";
+
+          // Best-effort atomic backfill of auth_user_id if column exists and is currently NULL
+          if (!authUserIdColumnMissing && !existingAuthId && candidate?.id) {
+            await this.fetchImpl(
+              `${this.url}/rest/v1/staff?id=eq.${encodeURIComponent(String(candidate.id))}&auth_user_id=is.null`,
+              {
+                method: "PATCH",
+                headers: this.serviceHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({ auth_user_id: authUserId }),
+              },
+            ).catch(() => null);
+          }
+        }
+      } else if (isServiceKeyError(byEmailRes.status, byEmailText)) {
+        return {
+          ok: false,
+          status: 500,
+          code: "SUPABASE_SERVICE_ROLE_KEY_NOT_CONFIGURED",
+          message: "Backend Supabase service-role key is invalid or missing (SUPABASE_SERVICE_ROLE_KEY).",
+        };
+      }
+    }
+
+    if (!matchedRow?.id) {
+      const schemaHint = authUserIdColumnMissing
+        ? " Apply migration 20261207_staff_auth_user_id_mapping.sql to add public.staff.auth_user_id and link this user."
+        : " Link this user's Supabase Auth UUID in public.staff.auth_user_id.";
+      const verifyHint =
+        authEmail && !isEmailVerified
+          ? " Supabase Auth email is unverified so email fallback was blocked."
+          : "";
+      return {
+        ok: false,
+        status: 403,
+        code: "STAFF_RECORD_NOT_MAPPED",
+        message: `Authenticated Supabase user (${authUserId}) is not mapped to any public.staff record.${verifyHint}${schemaHint}`,
+      };
+    }
+
+    const staffRole = String(matchedRow.role ?? "").trim().toUpperCase();
+    if (matchedRow.is_active !== true) {
+      return {
+        ok: false,
+        status: 403,
+        code: "STAFF_DEACTIVATED",
+        message: "Staff account is deactivated.",
+      };
+    }
+    if (!STAFF_ROLES.has(staffRole)) {
+      return {
+        ok: false,
+        status: 403,
+        code: "STAFF_ROLE_UNAUTHORIZED",
+        message: "Account does not have an authorized staff or admin role in public.staff.",
+      };
+    }
+
+    return {
+      ok: true,
+      mappingSource,
+      staff: {
+        id: String(matchedRow.id),
+        auth_user_id: authUserId,
+        staff_code: String(matchedRow.staff_code ?? ""),
+        full_name: String(matchedRow.full_name ?? ""),
+        email: String(matchedRow.email ?? ""),
+        role: staffRole,
+        department: String(matchedRow.department ?? ""),
+        is_active: true,
+      },
+    };
+  }
+
   async authenticateStudent(admissionNumber, password) {
+    if (!this.serviceRoleKey) {
+      return {
+        ok: false,
+        status: 500,
+        code: "SUPABASE_SERVICE_ROLE_KEY_NOT_CONFIGURED",
+        message: "Backend Supabase service-role key is not configured (SUPABASE_SERVICE_ROLE_KEY).",
+      };
+    }
     const res = await this.fetchImpl(`${this.url}/rest/v1/rpc/authenticate_student`, {
       method: "POST",
       headers: this.serviceHeaders({ "Content-Type": "application/json" }),
@@ -310,17 +655,24 @@ export class SupabaseAuthAndDataService {
     const text = await res.text();
     if (!res.ok) {
       let msg = "Invalid admission number or password.";
+      let status = 401;
+      let code = "INVALID_STUDENT_CREDENTIALS";
       try {
         const parsed = JSON.parse(text);
         if (parsed.message) msg = parsed.message;
+        if (msg.toLowerCase().includes("no api key found")) {
+          status = 500;
+          code = "SUPABASE_SERVICE_ROLE_KEY_NOT_CONFIGURED";
+          msg = "Backend Supabase service-role key is invalid or missing (SUPABASE_SERVICE_ROLE_KEY).";
+        }
       } catch {
         // Generic error
       }
-      return { ok: false, status: 401, message: msg };
+      return { ok: false, status, code, message: msg };
     }
     const parsed = JSON.parse(text);
     const row = Array.isArray(parsed) ? parsed[0] : parsed;
-    if (!row?.id) return { ok: false, status: 401, message: "Invalid student credentials." };
+    if (!row?.id) return { ok: false, status: 401, code: "INVALID_STUDENT_CREDENTIALS", message: "Invalid student credentials." };
     return {
       ok: true,
       student: {
@@ -386,6 +738,14 @@ export class SupabaseAuthAndDataService {
     }
 
     const { sub, role } = verified.claims;
+    if (!this.serviceRoleKey) {
+      return {
+        ok: false,
+        status: 500,
+        code: "SUPABASE_SERVICE_ROLE_KEY_NOT_CONFIGURED",
+        message: "Backend Supabase service-role key is not configured (SUPABASE_SERVICE_ROLE_KEY).",
+      };
+    }
     if (STAFF_ROLES.has(role)) {
       const staff = await this.fetchStaffById(sub);
       if (!staff || !staff.is_active || !STAFF_ROLES.has(staff.role)) {

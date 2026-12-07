@@ -100,7 +100,7 @@ async function startTestServer(app) {
   };
 }
 
-test("Vault initializes 20 OpenRouter, 10 Gemini, 3 ElevenLabs, 3 OpenAI, 1 Resend slots & encrypts disk storage", async () => {
+test("Vault initializes 10 Groq, 20 OpenRouter, 10 Gemini, 3 ElevenLabs, 3 OpenAI, 1 Resend slots & encrypts disk storage", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "edge-ai-vault-"));
   const vaultFile = path.join(tmpDir, ".edge-ai-vault.enc");
   const secretKey = "sk-or-v1-supersecret-openrouter-value-9988";
@@ -113,13 +113,14 @@ test("Vault initializes 20 OpenRouter, 10 Gemini, 3 ElevenLabs, 3 OpenAI, 1 Rese
   });
 
   const initial = vault.getPublicMaskedState();
+  assert.equal(initial.slots.filter((s) => s.provider === "GROQ").length, 10);
   assert.equal(initial.slots.filter((s) => s.provider === "OPENROUTER").length, 20);
   assert.equal(initial.slots.filter((s) => s.provider === "GEMINI").length, 10);
   assert.equal(initial.slots.filter((s) => s.provider === "ELEVENLABS").length, 3);
   assert.equal(initial.slots.filter((s) => s.provider === "OPENAI").length, 3);
   assert.equal(initial.slots.filter((s) => s.provider === "RESEND").length, 1);
   assert.ok(initial.slots.every((s) => !s.isConfigured && s.maskedKeyIdentifier === "Not Configured"));
-  assert.equal(initial.missingProviders.length, 5);
+  assert.equal(initial.missingProviders.length, 6);
 
   const saveRes = vault.setOrReplaceKey({
     actorRole: "ADMIN",
@@ -144,7 +145,8 @@ test("Vault initializes 20 OpenRouter, 10 Gemini, 3 ElevenLabs, 3 OpenAI, 1 Rese
   });
   const active = reloaded.resolveActiveKey("OPENROUTER");
   assert.equal(active?.rawPrivateKey, secretKey);
-  assert.equal(reloaded.getPublicMaskedState().slots[0].maskedKeyIdentifier, "sk-or-v1-••••••••9988");
+  const reloadedOrSlot = reloaded.getPublicMaskedState().slots.find((s) => s.slotId === "openrouter_slot_1");
+  assert.equal(reloadedOrSlot?.maskedKeyIdentifier, "sk-or-v1-••••••••9988");
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
@@ -316,7 +318,8 @@ test("Vault RBAC blocks Teacher & Student, enforces format validation, supports 
     assert.equal(fallbackTest.status, 200);
     const fallbackJson = await fallbackTest.json();
     assert.ok(fallbackJson.providerUsed.includes("Gemini"));
-    assert.equal(fetchCalls.filter((c) => c.url.includes("openrouter.ai")).length, 1);
+    const orCalls = fetchCalls.filter((c) => c.url.includes("openrouter.ai")).length;
+    assert.ok(orCalls >= 1 && orCalls <= 3, `Expected bounded OpenRouter outage retries (1..3), got ${orCalls}`);
     assert.equal(fetchCalls.filter((c) => c.url.includes("generativelanguage.googleapis.com")).length, 1);
 
     // 7. Authenticated Student can use AI Chat & TTS Proxy without seeing API keys
@@ -361,7 +364,8 @@ test("Vault RBAC blocks Teacher & Student, enforces format validation, supports 
   }
 });
 
-test("Vault configuration metadata covers exact slot counts for all 5 providers", () => {
+test("Vault configuration metadata covers exact slot counts for all 6 providers", () => {
+  assert.equal(PROVIDER_CONFIG.GROQ.slotCount, 10);
   assert.equal(PROVIDER_CONFIG.OPENROUTER.slotCount, 20);
   assert.equal(PROVIDER_CONFIG.GEMINI.slotCount, 10);
   assert.equal(PROVIDER_CONFIG.ELEVENLABS.slotCount, 3);

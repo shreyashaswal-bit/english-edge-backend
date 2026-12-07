@@ -2117,5 +2117,790 @@ test("12. Video upload saves any valid video with arbitrary names, spaces, paren
   }
 });
 
+function makeTestJwt(headerObj, payloadObj, secretOrSig = SECRET_SIGNING_KEY) {
+  const b64u = (obj) =>
+    Buffer.from(JSON.stringify(obj), "utf8")
+      .toString("base64")
+      .replace(/=/g, "")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_");
+  const headerB64 = b64u(headerObj);
+  const payloadB64 = b64u(payloadObj);
+  if (typeof secretOrSig === "function") {
+    return secretOrSig(`${headerB64}.${payloadB64}`);
+  }
+  return `${headerB64}.${payloadB64}.${secretOrSig}`;
+}
+
+test("13. Staff session token algorithm matrix (HS256 Bearer, invalid sig, expired, ES256/RS256/none, student RBAC, staff video & audio upload)", async () => {
+  const crypto = await import("node:crypto");
+  const { signEdgeSessionToken, verifyEdgeSessionToken } = await import(
+    "../src/services/supabaseAuthService.js"
+  );
+  const srv = await startTestServer();
+  try {
+    // 1. Valid staff token minted via /api/auth/staff-login
+    const staffLoginRes = await fetch(`${srv.baseUrl}/api/auth/staff-login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identifier: "teacher1@sttheresas.school", password: "teacher-password" }),
+    });
+    assert.equal(staffLoginRes.status, 200);
+    const staffLoginJson = await staffLoginRes.json();
+    assert.equal(staffLoginJson.token_type, "Bearer");
+    assert.equal(staffLoginJson.algorithm, "HS256");
+    assert.equal(staffLoginJson.user.role, "STAFF");
+    const staffToken = staffLoginJson.token;
+    const [hdrPart, payPart] = staffToken.split(".");
+    const decodedHdr = JSON.parse(Buffer.from(hdrPart, "base64url").toString("utf8"));
+    const decodedPay = JSON.parse(Buffer.from(payPart, "base64url").toString("utf8"));
+    assert.deepEqual(decodedHdr, { alg: "HS256", typ: "JWT" });
+    assert.equal(decodedPay.iss, "english-edge-auth");
+    assert.equal(decodedPay.role, "STAFF");
+    assert.equal(verifyEdgeSessionToken(staffToken, SECRET_SIGNING_KEY).ok, true);
+
+    // Also inspect /api/health tokenAlgorithm & supabaseConfigured flags
+    const healthJson = await (await fetch(`${srv.baseUrl}/api/health`)).json();
+    assert.equal(healthJson.status, "ok");
+    assert.equal(healthJson.signingSecretConfigured, true);
+    assert.equal(healthJson.supabaseConfigured, true);
+    assert.equal(healthJson.tokenAlgorithm, "HS256");
+
+    // 2. Invalid signature rejected with 401 INVALID_SIGNATURE
+    const forgedSigToken = `${hdrPart}.${payPart}.forged_signature_value`;
+    const badSigRes = await fetch(`${srv.baseUrl}/api/media/upload`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${forgedSigToken}`,
+        "X-Media-Prefix": "videos",
+        "X-File-Name": "bad_sig.mp4",
+        "Content-Type": "video/mp4",
+      },
+      body: VALID_MP4_BYTES,
+    });
+    assert.equal(badSigRes.status, 401);
+    assert.equal((await badSigRes.json()).code, "INVALID_SIGNATURE");
+
+    // 3. Expired HS256 token rejected with 401 TOKEN_EXPIRED
+    const nowSecForExp = Math.floor(Date.now() / 1000);
+    const { token: expiredToken } = signEdgeSessionToken(
+      { sub: "staff-teacher-1", role: "STAFF", email: "teacher1@sttheresas.school" },
+      SECRET_SIGNING_KEY,
+      60,
+      nowSecForExp - 7200
+    );
+    const expiredRes = await fetch(`${srv.baseUrl}/api/media/upload`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${expiredToken}`,
+        "X-Media-Prefix": "videos",
+        "X-File-Name": "expired.mp4",
+        "Content-Type": "video/mp4",
+      },
+      body: VALID_MP4_BYTES,
+    });
+    assert.equal(expiredRes.status, 401);
+    assert.equal((await expiredRes.json()).code, "TOKEN_EXPIRED");
+
+    // 4. Unsupported algorithms (GoTrue ES256, RS256, alg=none, wrong typ) & malformed token
+    const nowSec = Math.floor(Date.now() / 1000);
+    const unsupportedTokens = [
+      {
+        label: "Supabase GoTrue ES256",
+        token: makeTestJwt(
+          { alg: "ES256", kid: "35dbb041-1d61-4b9d-bac7-478a1ce0aaa0", typ: "JWT" },
+          { sub: "staff-teacher-1", role: "authenticated", iss: "https://uisxkpgeogdsojinuugm.supabase.co/auth/v1", iat: nowSec, exp: nowSec + 3600 },
+          (input) => {
+            const sig = crypto.createHmac("sha256", SECRET_SIGNING_KEY).update(input).digest("base64url");
+            return `${input}.${sig}`;
+          }
+        ),
+        expectedCode: "UNSUPPORTED_TOKEN_ALGORITHM",
+      },
+      {
+        label: "RS256",
+        token: makeTestJwt({ alg: "RS256", typ: "JWT" }, { sub: "staff-teacher-1", role: "STAFF", iat: nowSec, exp: nowSec + 3600 }, "fake_rsa_sig"),
+        expectedCode: "UNSUPPORTED_TOKEN_ALGORITHM",
+      },
+      {
+        label: "alg none",
+        token: makeTestJwt({ alg: "none", typ: "JWT" }, { sub: "staff-teacher-1", role: "ADMIN", iat: nowSec, exp: nowSec + 3600 }, "sig"),
+        expectedCode: "UNSUPPORTED_TOKEN_ALGORITHM",
+      },
+      {
+        label: "wrong typ",
+        token: makeTestJwt({ alg: "HS256", typ: "at+jwt" }, { sub: "staff-teacher-1", role: "STAFF", iat: nowSec, exp: nowSec + 3600 }, "sig"),
+        expectedCode: "UNSUPPORTED_TOKEN_ALGORITHM",
+      },
+      {
+        label: "malformed",
+        token: "not_a_three_part_jwt",
+        expectedCode: "MALFORMED_TOKEN",
+      },
+    ];
+    for (const tc of unsupportedTokens) {
+      const rejRes = await fetch(`${srv.baseUrl}/api/media/upload`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tc.token}`,
+          "X-Media-Prefix": "videos",
+          "X-File-Name": "blocked.mp4",
+          "Content-Type": "video/mp4",
+        },
+        body: VALID_MP4_BYTES,
+      });
+      assert.equal(rejRes.status, 401, `Expected 401 for ${tc.label}`);
+      const rejJson = await rejRes.json();
+      assert.equal(rejJson.code, tc.expectedCode, `Unexpected code for ${tc.label}: ${JSON.stringify(rejJson)}`);
+    }
+
+    // 5. Unauthorized student token uploading video or audio is denied with 403 FORBIDDEN_ROLE
+    const studentLoginRes = await fetch(`${srv.baseUrl}/api/auth/student-login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ admission_number: "ADM1001", password: "student-password" }),
+    });
+    assert.equal(studentLoginRes.status, 200);
+    const studentToken = (await studentLoginRes.json()).token;
+
+    for (const mediaCase of [
+      { prefix: "videos", fileName: "student_vid.mp4", contentType: "video/mp4", bytes: VALID_MP4_BYTES },
+      { prefix: "podcasts", fileName: "student_aud.mp3", contentType: "audio/mpeg", bytes: VALID_MP3_BYTES },
+    ]) {
+      const stuUpRes = await fetch(`${srv.baseUrl}/api/media/upload`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${studentToken}`,
+          "X-Media-Prefix": mediaCase.prefix,
+          "X-File-Name": mediaCase.fileName,
+          "Content-Type": mediaCase.contentType,
+        },
+        body: mediaCase.bytes,
+      });
+      assert.equal(stuUpRes.status, 403);
+      assert.equal((await stuUpRes.json()).code, "FORBIDDEN_ROLE");
+    }
+
+    // 6. Authorized staff video upload via Authorization: Bearer <token> (no X-Edge-Session)
+    const vidUpRes = await fetch(`${srv.baseUrl}/api/media/upload`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${staffToken}`,
+        "X-Media-Prefix": "videos",
+        "X-File-Name": "staff_hs256_video.mp4",
+        "Content-Type": "video/mp4",
+      },
+      body: VALID_MP4_BYTES,
+    });
+    assert.equal(vidUpRes.status, 201);
+    const vidUpJson = await vidUpRes.json();
+    assert.ok(vidUpJson.object_key.startsWith("videos/"));
+
+    const vidSaveRes = await fetch(`${srv.baseUrl}/api/media/videos`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${staffToken}`,
+      },
+      body: JSON.stringify({
+        id: "hs256-vid-1",
+        title: "HS256 Bearer Video Test",
+        description: "Verified with HS256 Authorization Bearer",
+        target_class: "Class 10",
+        status: "PUBLISHED",
+        source_type: "upload",
+        storage_provider: "backblaze_b2",
+        storage_path: vidUpJson.object_key,
+        b2_object_key: vidUpJson.object_key,
+        mime_type: "video/mp4",
+        created_by: "teacher1@sttheresas.school",
+      }),
+    });
+    assert.equal(vidSaveRes.status, 201);
+
+    // 7. Authorized staff audio upload via Authorization: Bearer <token> & playback verification
+    const audUpRes = await fetch(`${srv.baseUrl}/api/media/upload`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${staffToken}`,
+        "X-Media-Prefix": "podcasts",
+        "X-File-Name": "staff_hs256_audio.mp3",
+        "Content-Type": "audio/mpeg",
+      },
+      body: VALID_MP3_BYTES,
+    });
+    assert.equal(audUpRes.status, 201);
+    const audUpJson = await audUpRes.json();
+    assert.ok(audUpJson.object_key.startsWith("podcasts/"));
+
+    const audSaveRes = await fetch(`${srv.baseUrl}/api/media/podcasts`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${staffToken}`,
+      },
+      body: JSON.stringify({
+        id: "hs256-pod-1",
+        title: "HS256 Bearer Podcast Test",
+        description: "Verified with HS256 Authorization Bearer",
+        audio_path: audUpJson.object_key,
+        target_class: "Class 10",
+        target_section: "All Sections",
+        status: "PUBLISHED",
+        file_size_bytes: VALID_MP3_BYTES.byteLength,
+        content_hash: "hs256-test-hash-1",
+        storage_provider: "backblaze_b2",
+        b2_object_key: audUpJson.object_key,
+        mime_type: "audio/mpeg",
+        created_by: "teacher1@sttheresas.school",
+      }),
+    });
+    assert.equal(audSaveRes.status, 201);
+
+    // Playback check via Bearer token for both video and podcast
+    for (const playCheck of [
+      { media_type: "video", id: "hs256-vid-1", object_key: vidUpJson.object_key },
+      { media_type: "podcast", id: "hs256-pod-1", object_key: audUpJson.object_key },
+    ]) {
+      const pRes = await fetch(`${srv.baseUrl}/api/media/playback-url`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${studentToken}`,
+        },
+        body: JSON.stringify(playCheck),
+      });
+      assert.equal(pRes.status, 200);
+      const pJson = await pRes.json();
+      assert.equal(pJson.provider, "backblaze_b2");
+      assert.ok(pJson.signed_url.includes(encodeURIComponent(playCheck.object_key)));
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test("14. Missing SUPABASE_SERVICE_ROLE_KEY returns explicit 500 config error, and staff table fallback works when RPC returns 404", async () => {
+  const crypto = await import("node:crypto");
+  const { verifyEdgeSessionToken } = await import("../src/services/supabaseAuthService.js");
+  const s3Harness = createFakeS3Harness();
+
+  // Part A: Missing SUPABASE_SERVICE_ROLE_KEY fails cleanly with 500 SUPABASE_SERVICE_ROLE_KEY_NOT_CONFIGURED
+  const missingKeyConfig = loadBackendConfig({
+    B2_KEY_ID: TEST_B2_KEY_ID,
+    B2_APPLICATION_KEY: TEST_B2_APP_KEY,
+    B2_BUCKET_NAME: "english-edge-media",
+    B2_ENDPOINT: "https://s3.us-east-005.backblazeb2.com",
+    B2_REGION: "us-east-005",
+    SUPABASE_URL: "https://uisxkpgeogdsojinuugm.supabase.co",
+    SUPABASE_SERVICE_ROLE_KEY: "",
+    STAFF_SESSION_SIGNING_SECRET: SECRET_SIGNING_KEY,
+  });
+  assert.equal(missingKeyConfig.supabase.isConfigured, false);
+  const missingApp = createApp(missingKeyConfig, {
+    b2Service: new BackblazeB2StorageService(missingKeyConfig.b2, {
+      s3Client: s3Harness.s3Client,
+      presignFn: s3Harness.presignFn,
+    }),
+    supabaseService: new SupabaseAuthAndDataService(missingKeyConfig, {
+      fetchImpl: async () => new Response("should not be called", { status: 500 }),
+    }),
+  });
+  const missingServer = http.createServer(missingApp);
+  await new Promise((resolve) => missingServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const baseUrl = `http://127.0.0.1:${missingServer.address().port}`;
+    const health = await (await fetch(`${baseUrl}/api/health`)).json();
+    assert.equal(health.supabaseConfigured, false);
+
+    const loginRes = await fetch(`${baseUrl}/api/auth/staff-login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identifier: "Admin1@gmail.com", password: "any" }),
+    });
+    assert.equal(loginRes.status, 500);
+    const loginJson = await loginRes.json();
+    assert.equal(loginJson.code, "SUPABASE_SERVICE_ROLE_KEY_NOT_CONFIGURED");
+  } finally {
+    await new Promise((resolve) => missingServer.close(resolve));
+  }
+
+  // Part B: Live Supabase schema compatibility when verify_staff_credentials RPC is 404 (uses /rest/v1/staff SHA-256 salted password)
+  const expectedHash = crypto
+    .createHash("sha256")
+    .update("englishedge_salt_LiveSchemaPass#1", "utf8")
+    .digest("hex");
+  const validConfig = loadBackendConfig({
+    B2_KEY_ID: TEST_B2_KEY_ID,
+    B2_APPLICATION_KEY: TEST_B2_APP_KEY,
+    B2_BUCKET_NAME: "english-edge-media",
+    B2_ENDPOINT: "https://s3.us-east-005.backblazeb2.com",
+    B2_REGION: "us-east-005",
+    SUPABASE_URL: "https://uisxkpgeogdsojinuugm.supabase.co",
+    SUPABASE_SERVICE_ROLE_KEY: TEST_SERVICE_ROLE,
+    STAFF_SESSION_SIGNING_SECRET: SECRET_SIGNING_KEY,
+  });
+  const tableFallbackApp = createApp(validConfig, {
+    b2Service: new BackblazeB2StorageService(validConfig.b2, {
+      s3Client: s3Harness.s3Client,
+      presignFn: s3Harness.presignFn,
+    }),
+    supabaseService: new SupabaseAuthAndDataService(validConfig, {
+      fetchImpl: async (urlString) => {
+        const u = new URL(urlString);
+        if (u.pathname.endsWith("/rest/v1/rpc/verify_staff_credentials")) {
+          return new Response(
+            JSON.stringify({ code: "PGRST202", message: "Could not find the function public.verify_staff_credentials" }),
+            { status: 404, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (u.pathname.endsWith("/rest/v1/staff")) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: "adm_1",
+                staff_code: "ADM1",
+                full_name: "Mrs. Deepti Florence",
+                email: "Admin1@gmail.com",
+                role: "ADMIN",
+                department: "School Administration",
+                is_active: true,
+                password_hash: expectedHash,
+              },
+            ]),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    }),
+  });
+  const fallbackServer = http.createServer(tableFallbackApp);
+  await new Promise((resolve) => fallbackServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const baseUrl = `http://127.0.0.1:${fallbackServer.address().port}`;
+    const res = await fetch(`${baseUrl}/api/auth/staff-login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identifier: "Admin1@gmail.com", password: "LiveSchemaPass#1" }),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.algorithm, "HS256");
+    assert.equal(json.token_type, "Bearer");
+    const verified = verifyEdgeSessionToken(json.token, SECRET_SIGNING_KEY);
+    assert.equal(verified.ok, true);
+    assert.equal(verified.claims.role, "ADMIN");
+  } finally {
+    await new Promise((resolve) => fallbackServer.close(resolve));
+  }
+});
+
+test("15. Auth exchange diagnostic logging reports status/code/tokenIssued safely and NEVER logs secrets or raw tokens", async () => {
+  const srv = await startTestServer();
+  const capturedLogs = [];
+  const origInfo = console.info;
+  const origWarn = console.warn;
+  const origError = console.error;
+  console.info = (...args) => capturedLogs.push(args.map(String).join(" "));
+  console.warn = (...args) => capturedLogs.push(args.map(String).join(" "));
+  console.error = (...args) => capturedLogs.push(args.map(String).join(" "));
+
+  try {
+    // 1. Verify /api/health reports supabaseConfigured and tokenAlgorithm: HS256
+    const health = await (await fetch(`${srv.baseUrl}/api/health`)).json();
+    assert.equal(health.supabaseConfigured, true);
+    assert.equal(health.tokenAlgorithm, "HS256");
+
+    // 2. Bad password -> 401 logged safely without exposing password
+    const badRes = await fetch(`${srv.baseUrl}/api/auth/staff-login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identifier: "Admin1@gmail.com", password: "SuperSecretWrongPassword999" }),
+    });
+    assert.equal(badRes.status, 401);
+
+    // 3. Valid login -> 200 logged with tokenIssued=true & algorithm=HS256, without raw JWT in logs
+    const okRes = await fetch(`${srv.baseUrl}/api/auth/staff-login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identifier: "Admin1@gmail.com", password: "admin-password" }),
+    });
+    assert.equal(okRes.status, 200);
+    const okJson = await okRes.json();
+    assert.ok(okJson.token);
+
+    const authLogs = capturedLogs.filter((l) => l.includes("[EnglishEdgeAuth]"));
+    assert.ok(authLogs.some((l) => l.includes('"status":401') && l.includes('"tokenIssued":false')));
+    assert.ok(authLogs.some((l) => l.includes('"status":200') && l.includes('"tokenIssued":true') && l.includes('"algorithm":"HS256"')));
+
+    const joinedLogs = capturedLogs.join("\n");
+    assertNoSecretsLeaked(joinedLogs);
+    assert.equal(joinedLogs.includes("SuperSecretWrongPassword999"), false, "Passwords must never be logged");
+    assert.equal(joinedLogs.includes("admin-password"), false, "Passwords must never be logged");
+    assert.equal(joinedLogs.includes(okJson.token), false, "Raw JWT tokens must never be logged");
+  } finally {
+    console.info = origInfo;
+    console.warn = origWarn;
+    console.error = origError;
+    await srv.close();
+  }
+});
+
+test("16. /api/auth/supabase-exchange validates Supabase token server-side, maps public.staff via auth_user_id UUID (and rejects inactive/unmapped/invalid/student tokens)", async () => {
+  const { signEdgeSessionToken, verifyEdgeSessionToken } = await import("../src/services/supabaseAuthService.js");
+  const s3Harness = createFakeS3Harness();
+  const validConfig = loadBackendConfig({
+    B2_KEY_ID: TEST_B2_KEY_ID,
+    B2_APPLICATION_KEY: TEST_B2_APP_KEY,
+    B2_BUCKET_NAME: "english-edge-media",
+    B2_ENDPOINT: "https://s3.us-east-005.backblazeb2.com",
+    B2_REGION: "us-east-005",
+    SUPABASE_URL: "https://uisxkpgeogdsojinuugm.supabase.co",
+    SUPABASE_SERVICE_ROLE_KEY: TEST_SERVICE_ROLE,
+    STAFF_SESSION_SIGNING_SECRET: SECRET_SIGNING_KEY,
+  });
+
+  const adminAuthUuid = "11111111-2222-4333-8444-555555555551";
+  const teacherAuthUuid = "11111111-2222-4333-8444-555555555552";
+  const inactiveAuthUuid = "11111111-2222-4333-8444-555555555553";
+  const unmappedAuthUuid = "11111111-2222-4333-8444-555555555554";
+  const unverifiedEmailAuthUuid = "11111111-2222-4333-8444-555555555555";
+  const studentRoleRowAuthUuid = "11111111-2222-4333-8444-555555555556";
+
+  const staffRows = [
+    {
+      id: "staff-admin-uuid-1",
+      auth_user_id: adminAuthUuid,
+      staff_code: "ADMIN1",
+      full_name: "Mrs. Deepti Florence",
+      email: "admin-real@sttheresas.school",
+      role: "ADMIN",
+      department: "School Administration",
+      is_active: true,
+    },
+    {
+      id: "staff-teacher-uuid-1",
+      auth_user_id: null, // Unbound initially — tests verified-email fallback + atomic backfill
+      staff_code: "TEACH1",
+      full_name: "Ms. Anita Sharma",
+      email: "teacher@sttheresas.school",
+      role: "TEACHER",
+      department: "English Faculty",
+      is_active: true,
+    },
+    {
+      id: "staff-inactive-uuid-1",
+      auth_user_id: inactiveAuthUuid,
+      staff_code: "STF_OFF",
+      full_name: "Inactive Staff",
+      email: "inactive@sttheresas.school",
+      role: "STAFF",
+      department: "Support",
+      is_active: false,
+    },
+    {
+      id: "staff-student-role-row",
+      auth_user_id: studentRoleRowAuthUuid,
+      staff_code: "STU_ROW",
+      full_name: "Misconfigured Student Role",
+      email: "studentrole@sttheresas.school",
+      role: "STUDENT",
+      department: "None",
+      is_active: true,
+    },
+  ];
+
+  const authUsersByToken = new Map([
+    [
+      "sb-es256-admin-token",
+      {
+        id: adminAuthUuid,
+        aud: "authenticated",
+        email: "ignored-different-email@example.com", // Proves auth_user_id UUID takes priority over email!
+        email_confirmed_at: "2026-01-01T00:00:00Z",
+        user_metadata: { role: "STAFF" }, // Intentionally lower privilege; server must use public.staff.role = ADMIN
+      },
+    ],
+    [
+      "sb-es256-teacher-token",
+      {
+        id: teacherAuthUuid,
+        aud: "authenticated",
+        email: "teacher@sttheresas.school",
+        email_confirmed_at: "2026-01-01T00:00:00Z",
+        user_metadata: { role: "ADMIN" }, // Client metadata claims ADMIN; server MUST trust public.staff (TEACHER) only!
+      },
+    ],
+    [
+      "sb-es256-inactive-token",
+      {
+        id: inactiveAuthUuid,
+        aud: "authenticated",
+        email: "inactive@sttheresas.school",
+        email_confirmed_at: "2026-01-01T00:00:00Z",
+      },
+    ],
+    [
+      "sb-es256-unmapped-token",
+      {
+        id: unmappedAuthUuid,
+        aud: "authenticated",
+        email: "outsider@gmail.com",
+        email_confirmed_at: "2026-01-01T00:00:00Z",
+        user_metadata: { role: "ADMIN" },
+      },
+    ],
+    [
+      "sb-es256-unverified-token",
+      {
+        id: unverifiedEmailAuthUuid,
+        aud: "authenticated",
+        email: "admin-real@sttheresas.school",
+        email_confirmed_at: null, // Unverified email must NEVER claim an admin staff record!
+      },
+    ],
+    [
+      "sb-es256-student-role-token",
+      {
+        id: studentRoleRowAuthUuid,
+        aud: "authenticated",
+        email: "studentrole@sttheresas.school",
+        email_confirmed_at: "2026-01-01T00:00:00Z",
+      },
+    ],
+  ]);
+
+  let patchedAuthUserId = null;
+  const videoRows = [];
+
+  const supabaseStub = new SupabaseAuthAndDataService(validConfig, {
+    fetchImpl: async (urlString, init = {}) => {
+      const u = new URL(urlString);
+      const method = (init.method ?? "GET").toUpperCase();
+      const jsonResp = (data, status = 200) =>
+        new Response(JSON.stringify(data), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        });
+
+      if (u.pathname === "/auth/v1/user" && method === "GET") {
+        assert.equal(init.headers?.apikey, TEST_SERVICE_ROLE);
+        const token = String(init.headers?.Authorization ?? "").replace(/^Bearer\s+/i, "").trim();
+        const user = authUsersByToken.get(token);
+        if (!user) {
+          return jsonResp({ code: 401, error_code: "bad_jwt", msg: "invalid JWT" }, 401);
+        }
+        return jsonResp(user, 200);
+      }
+
+      if (u.pathname === "/rest/v1/staff") {
+        if (method === "PATCH") {
+          const patchBody = JSON.parse(init.body);
+          const idEq = u.searchParams.get("id")?.replace(/^eq\./, "");
+          const target = staffRows.find((r) => r.id === idEq);
+          if (target && patchBody.auth_user_id) {
+            target.auth_user_id = patchBody.auth_user_id;
+            patchedAuthUserId = patchBody.auth_user_id;
+          }
+          return new Response(null, { status: 204 });
+        }
+
+        const authEq = u.searchParams.get("auth_user_id")?.replace(/^eq\./, "");
+        if (authEq) {
+          return jsonResp(staffRows.filter((r) => r.auth_user_id === authEq), 200);
+        }
+        const idEq = u.searchParams.get("id")?.replace(/^eq\./, "");
+        if (idEq) {
+          return jsonResp(staffRows.filter((r) => r.id === idEq), 200);
+        }
+        const emailIlike = u.searchParams.get("email")?.replace(/^ilike\./, "").toLowerCase();
+        if (emailIlike) {
+          return jsonResp(staffRows.filter((r) => String(r.email ?? "").toLowerCase() === emailIlike), 200);
+        }
+        return jsonResp([], 200);
+      }
+
+      if (u.pathname === "/rest/v1/videos") {
+        if (method === "POST") {
+          const payload = JSON.parse(init.body);
+          const created = { id: `vid-${videoRows.length + 1}`, ...payload };
+          videoRows.push(created);
+          return jsonResp([created], 201);
+        }
+        const b2KeyEq = u.searchParams.get("b2_object_key")?.replace(/^eq\./, "");
+        if (b2KeyEq) {
+          return jsonResp(videoRows.filter((v) => v.b2_object_key === b2KeyEq), 200);
+        }
+        return jsonResp(videoRows, 200);
+      }
+
+      return jsonResp({ error: `Unhandled ${u.pathname}` }, 404);
+    },
+  });
+
+  const exchangeApp = createApp(validConfig, {
+    b2Service: new BackblazeB2StorageService(validConfig.b2, {
+      s3Client: s3Harness.s3Client,
+      presignFn: s3Harness.presignFn,
+    }),
+    supabaseService: supabaseStub,
+  });
+
+  const srv = http.createServer(exchangeApp);
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+
+  try {
+    // 1. Admin Supabase login -> HS256 exchange via auth_user_id UUID (server role ADMIN, ignoring metadata STAFF)
+    const adminRes = await fetch(`${baseUrl}/api/auth/supabase-exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ supabase_access_token: "sb-es256-admin-token" }),
+    });
+    assert.equal(adminRes.status, 200);
+    const adminJson = await adminRes.json();
+    assert.equal(adminJson.token_type, "Bearer");
+    assert.equal(adminJson.algorithm, "HS256");
+    assert.equal(adminJson.mapping_source, "auth_user_id");
+    assert.equal(adminJson.user.role, "ADMIN");
+    const adminVerified = verifyEdgeSessionToken(adminJson.token, SECRET_SIGNING_KEY);
+    assert.equal(adminVerified.ok, true);
+    assert.equal(adminVerified.claims.sub, "staff-admin-uuid-1");
+    assert.equal(adminVerified.claims.role, "ADMIN");
+
+    // Verify Admin HS256 token works for B2 upload and signed playback URL
+    const uploadRes = await fetch(`${baseUrl}/api/media/upload`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminJson.token}`,
+        "X-Media-Prefix": "videos",
+        "X-File-Name": "lesson_admin.mp4",
+        "Content-Type": "video/mp4",
+      },
+      body: VALID_MP4_BYTES,
+    });
+    assert.equal(uploadRes.status, 201);
+    const uploadJson = await uploadRes.json();
+    assert.ok(uploadJson.object_key.startsWith("videos/"));
+
+    const saveMetaRes = await fetch(`${baseUrl}/api/media/videos`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminJson.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        title: "Admin Lesson Video",
+        description: "Test video",
+        target_class: "Class 10",
+        target_section: "All Sections",
+        status: "PUBLISHED",
+        b2_object_key: uploadJson.object_key,
+        storage_provider: "backblaze_b2",
+        storage_path: uploadJson.object_key,
+        mime_type: "video/mp4",
+        file_size_bytes: VALID_MP4_BYTES.byteLength,
+      }),
+    });
+    assert.equal(saveMetaRes.status, 201);
+
+    const playRes = await fetch(`${baseUrl}/api/media/playback-url`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminJson.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ object_key: uploadJson.object_key, media_type: "video" }),
+    });
+    assert.equal(playRes.status, 200);
+    const playJson = await playRes.json();
+    assert.ok(playJson.signed_url);
+
+    // 2. Teacher Supabase login -> HS256 exchange resolves public.staff.role = TEACHER (never escalated to metadata ADMIN)
+    const teacherRes = await fetch(`${baseUrl}/api/auth/supabase-exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ supabase_access_token: "sb-es256-teacher-token" }),
+    });
+    assert.equal(teacherRes.status, 200);
+    const teacherJson = await teacherRes.json();
+    assert.equal(teacherJson.user.role, "TEACHER");
+    assert.equal(patchedAuthUserId, teacherAuthUuid, "Verified email fallback should backfill auth_user_id cleanly");
+
+    // 3. Inactive staff -> 403 STAFF_DEACTIVATED
+    const inactiveRes = await fetch(`${baseUrl}/api/auth/supabase-exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ supabase_access_token: "sb-es256-inactive-token" }),
+    });
+    assert.equal(inactiveRes.status, 403);
+    assert.equal((await inactiveRes.json()).code, "STAFF_DEACTIVATED");
+
+    // 4. Unmapped Supabase user (even with fake metadata.role=ADMIN) -> 403 STAFF_RECORD_NOT_MAPPED
+    const unmappedRes = await fetch(`${baseUrl}/api/auth/supabase-exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ supabase_access_token: "sb-es256-unmapped-token" }),
+    });
+    assert.equal(unmappedRes.status, 403);
+    const unmappedJson = await unmappedRes.json();
+    assert.equal(unmappedJson.code, "STAFF_RECORD_NOT_MAPPED");
+    assert.ok(unmappedJson.message.includes(unmappedAuthUuid));
+
+    // 5. Unverified email matching admin row -> blocked (403 STAFF_RECORD_NOT_MAPPED)
+    const unverifiedRes = await fetch(`${baseUrl}/api/auth/supabase-exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ supabase_access_token: "sb-es256-unverified-token" }),
+    });
+    assert.equal(unverifiedRes.status, 403);
+    assert.equal((await unverifiedRes.json()).code, "STAFF_RECORD_NOT_MAPPED");
+
+    // 6. Non-staff role (STUDENT row in public.staff) -> 403 STAFF_ROLE_UNAUTHORIZED
+    const stuRoleRes = await fetch(`${baseUrl}/api/auth/supabase-exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ supabase_access_token: "sb-es256-student-role-token" }),
+    });
+    assert.equal(stuRoleRes.status, 403);
+    assert.equal((await stuRoleRes.json()).code, "STAFF_ROLE_UNAUTHORIZED");
+
+    // 7. Invalid / tampered / unsigned Supabase token -> 401 INVALID_SUPABASE_TOKEN
+    const forgedJwt = `${Buffer.from('{"alg":"none","typ":"JWT"}').toString("base64url")}.${Buffer.from(
+      JSON.stringify({ sub: adminAuthUuid, role: "authenticated", user_metadata: { role: "ADMIN" } }),
+    ).toString("base64url")}.`;
+    const invalidRes = await fetch(`${baseUrl}/api/auth/supabase-exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ supabase_access_token: forgedJwt }),
+    });
+    assert.equal(invalidRes.status, 401);
+    assert.equal((await invalidRes.json()).code, "INVALID_SUPABASE_TOKEN");
+
+    // 8. Student HS256 token rejected from staff upload (403)
+    const studentToken = signEdgeSessionToken(
+      { sub: "stu-1", role: "STUDENT", admission_number: "STS-101" },
+      SECRET_SIGNING_KEY,
+    ).token;
+    // Also stub students endpoint on supabaseStub not matching here -> verify staff upload guard rejects STUDENT before DB
+    const studentUploadRes = await fetch(`${baseUrl}/api/media/upload`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${studentToken}`,
+        "X-Media-Prefix": "videos",
+        "X-File-Name": "student_forbidden.mp4",
+        "Content-Type": "video/mp4",
+      },
+      body: VALID_MP4_BYTES,
+    });
+    assert.equal(studentUploadRes.status, 403);
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+
+
 
 

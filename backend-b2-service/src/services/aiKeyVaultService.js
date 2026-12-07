@@ -3,6 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const PROVIDER_CONFIG = Object.freeze({
+  GROQ: {
+    wireName: "GROQ",
+    displayName: "Groq Cloud AI",
+    priorityRole: "PRIMARY_FAST",
+    slotCount: 10,
+    defaultModel: "llama-3.3-70b-versatile",
+    usageSummary: "Ultra-fast primary AI engine (14 Groq models) with automatic cascade into OpenRouter & 50+ fallbacks.",
+    keyPrefixHint: "gsk_...",
+  },
   OPENROUTER: {
     wireName: "OPENROUTER",
     displayName: "OpenRouter",
@@ -59,7 +68,8 @@ export function maskApiKey(rawKey) {
     return `${clean.slice(0, 2)}••••${clean.slice(-2)}`;
   }
   let prefix = clean.slice(0, 4);
-  if (clean.startsWith("sk-or-v1-")) prefix = "sk-or-v1-";
+  if (clean.startsWith("gsk_")) prefix = "gsk_";
+  else if (clean.startsWith("sk-or-v1-")) prefix = "sk-or-v1-";
   else if (clean.startsWith("sk-or-")) prefix = "sk-or-";
   else if (clean.startsWith("sk-")) prefix = "sk-";
   else if (clean.startsWith("AIza")) prefix = "AIza";
@@ -81,6 +91,11 @@ export function validateApiKeyFormat(provider, rawKey) {
   }
 
   switch (prov) {
+    case "GROQ":
+      if (!clean.startsWith("gsk_")) {
+        return { valid: false, message: "Groq API keys must start with 'gsk_' (e.g., gsk_...)." };
+      }
+      return { valid: true };
     case "OPENROUTER":
       if (!clean.startsWith("sk-or-")) {
         return { valid: false, message: "OpenRouter API keys must start with 'sk-or-' (e.g., sk-or-v1-...)." };
@@ -151,6 +166,7 @@ export class BackendAiKeyVaultService {
     this.skippedProviders = new Set();
     this.featureTestResults = new Map();
     this.defaultModels = {
+      GROQ: PROVIDER_CONFIG.GROQ.defaultModel,
       OPENROUTER: PROVIDER_CONFIG.OPENROUTER.defaultModel,
       GEMINI: PROVIDER_CONFIG.GEMINI.defaultModel,
       ELEVENLABS: PROVIDER_CONFIG.ELEVENLABS.defaultModel,
@@ -191,6 +207,7 @@ export class BackendAiKeyVaultService {
 
   _hydrateFromEnv(env = {}) {
     const envPairs = [
+      ["GROQ", "groq_slot_1", env.GROQ_API_KEY],
       ["OPENROUTER", "openrouter_slot_1", env.OPENROUTER_API_KEY],
       ["GEMINI", "gemini_slot_1", env.GEMINI_API_KEY],
       ["ELEVENLABS", "elevenlabs_slot_1", env.ELEVENLABS_API_KEY],
@@ -545,7 +562,20 @@ export class BackendAiKeyVaultService {
     const model = this.defaultModels[rec.provider];
     try {
       let response;
-      if (rec.provider === "OPENROUTER") {
+      if (rec.provider === "GROQ") {
+        response = await this.fetchImpl("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${rec.rawPrivateKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model,
+            messages: [{ role: "user", content: "Reply with OK." }],
+            max_tokens: 12,
+          }),
+        });
+      } else if (rec.provider === "OPENROUTER") {
         response = await this.fetchImpl("https://openrouter.ai/api/v1/chat/completions", {
           method: "POST",
           headers: {
@@ -688,143 +718,276 @@ export class BackendAiKeyVaultService {
   }
 
   async queryBestAiProvider({ messages, jsonObjectMode = false, maxTokens = 900, temperature = 0.4 }) {
+    const groqSlot = this.resolveActiveKey("GROQ");
     const openRouterSlot = this.resolveActiveKey("OPENROUTER");
     const geminiSlot = this.resolveActiveKey("GEMINI");
     const openAiSlot = this.resolveActiveKey("OPENAI");
 
-    if (!openRouterSlot && !geminiSlot && !openAiSlot) {
+    if (!groqSlot && !openRouterSlot && !geminiSlot && !openAiSlot) {
       return {
         ok: false,
         status: 503,
         code: "AI_NOT_CONFIGURED",
-        message: "AI providers are not configured. Administrator must configure OpenRouter (Primary) or Google Gemini (Secondary) in the API Keys Vault.",
+        message: "AI providers are not configured. Administrator must configure Groq, OpenRouter, or Google Gemini in the API Keys Vault.",
       };
     }
 
+    const groqModels = [
+      this.defaultModels.GROQ,
+      "llama-3.3-70b-versatile",
+      "llama-3.1-8b-instant",
+      "meta-llama/llama-4-scout-17b-16e-instruct",
+      "meta-llama/llama-4-maverick-17b-128e-instruct",
+      "qwen/qwen3-32b",
+      "openai/gpt-oss-120b",
+      "openai/gpt-oss-20b",
+      "moonshotai/kimi-k2-instruct",
+      "gemma2-9b-it",
+      "llama3-70b-8192",
+      "llama3-8b-8192",
+      "mixtral-8x7b-32768",
+      "deepseek-r1-distill-llama-70b",
+      "compound-beta",
+    ];
+    const openRouterModels = [
+      this.defaultModels.OPENROUTER,
+      "openai/gpt-4o-mini",
+      "openrouter/auto",
+      "meta-llama/llama-3.3-70b-instruct:free",
+      "google/gemini-2.0-flash-exp:free",
+      "google/gemini-2.5-flash",
+      "google/gemma-3-27b-it:free",
+      "google/gemma-3-12b-it:free",
+      "google/gemma-3-4b-it:free",
+      "deepseek/deepseek-chat-v3-0324:free",
+      "deepseek/deepseek-r1:free",
+      "deepseek/deepseek-r1-0528:free",
+      "deepseek/deepseek-chat",
+      "qwen/qwen3-32b:free",
+      "qwen/qwen3-14b:free",
+      "qwen/qwen3-8b:free",
+      "qwen/qwen-2.5-72b-instruct:free",
+      "qwen/qwen-2.5-7b-instruct",
+      "mistralai/mistral-small-3.1-24b-instruct:free",
+      "mistralai/mistral-7b-instruct:free",
+      "mistralai/mistral-nemo:free",
+      "meta-llama/llama-3.2-3b-instruct:free",
+      "meta-llama/llama-3.1-8b-instruct:free",
+      "meta-llama/llama-4-scout:free",
+      "meta-llama/llama-4-maverick:free",
+      "nvidia/llama-3.1-nemotron-nano-8b-v1:free",
+      "microsoft/phi-4",
+      "anthropic/claude-3.5-haiku",
+      "openai/gpt-4.1-mini",
+      "openai/gpt-4.1-nano",
+      "cohere/command-r7b-12-2024",
+      "nousresearch/hermes-3-llama-3.1-405b:free",
+      "openrouter/free",
+    ];
+    const geminiModels = [this.defaultModels.GEMINI, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash"];
+    const openAiModels = [this.defaultModels.OPENAI, "gpt-4o-mini", "gpt-4.1-mini"];
+
+    const uniq = (arr) => Array.from(new Set(arr.filter(Boolean)));
+    const stripThink = (s) => String(s ?? "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
     const errors = [];
 
-    // 1. PRIMARY: OpenRouter (single attempt — respects quotas, no infinite retries)
-    if (openRouterSlot) {
-      const model = this.defaultModels.OPENROUTER;
-      try {
-        const resp = await this.fetchImpl("https://openrouter.ai/api/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${openRouterSlot.rawPrivateKey}`,
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://englishedge.school",
-            "X-Title": "English Edge School App",
-          },
-          body: JSON.stringify({
-            model,
-            messages,
-            max_tokens: Math.min(Math.max(100, Number(maxTokens) || 900), 2500),
-            temperature: Math.min(Math.max(0, Number(temperature) ?? 0.4), 1.5),
-            ...(jsonObjectMode ? { response_format: { type: "json_object" } } : {}),
-          }),
-        });
-        const bodyText = await resp.text();
-        if (resp.ok) {
-          const parsed = JSON.parse(bodyText);
-          const content = String(parsed?.choices?.[0]?.message?.content ?? "").trim();
-          if (content) {
-            openRouterSlot.status = "ACTIVE";
-            openRouterSlot.lastTestedAt = nowFormatted();
-            openRouterSlot.lastErrorMessage = "";
-            this.featureTestResults.set("OPENROUTER", "PASS");
-            this._saveVaultToDisk();
-            return { ok: true, status: 200, text: content, provider: `OpenRouter (${model})` };
+    // 1. GROQ (14 fast fallback models)
+    if (groqSlot) {
+      let outageCount = 0;
+      for (const model of uniq(groqModels)) {
+        try {
+          const resp = await this.fetchImpl("https://api.groq.com/openai/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${groqSlot.rawPrivateKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              model,
+              messages,
+              max_tokens: Math.min(Math.max(100, Number(maxTokens) || 900), 2500),
+              temperature: Math.min(Math.max(0, Number(temperature) ?? 0.4), 1.5),
+              ...(jsonObjectMode ? { response_format: { type: "json_object" } } : {}),
+            }),
+          });
+          const bodyText = await resp.text();
+          if (resp.ok) {
+            const parsed = JSON.parse(bodyText);
+            const content = stripThink(parsed?.choices?.[0]?.message?.content);
+            if (content) {
+              groqSlot.status = "ACTIVE";
+              groqSlot.lastTestedAt = nowFormatted();
+              groqSlot.lastErrorMessage = "";
+              this.featureTestResults.set("GROQ", "PASS");
+              this._saveVaultToDisk();
+              return { ok: true, status: 200, text: content, provider: `Groq (${model})` };
+            }
+          } else {
+            const detail = extractSafeErrorDetail(bodyText) || `HTTP ${resp.status}`;
+            if (errors.length < 6) errors.push(`Groq (${model}) HTTP ${resp.status}: ${detail}`);
+            if (resp.status === 401 || resp.status === 403) {
+              groqSlot.status = "INVALID";
+              groqSlot.lastErrorMessage = `Groq HTTP ${resp.status}: ${detail}`;
+              break;
+            }
+            if (resp.status >= 500) {
+              outageCount += 1;
+              if (outageCount >= 3) break;
+            }
           }
-          errors.push("OpenRouter returned blank content.");
-        } else {
-          const detail = extractSafeErrorDetail(bodyText) || `HTTP ${resp.status}`;
-          openRouterSlot.status = resp.status === 401 || resp.status === 403 ? "INVALID" : resp.status === 429 ? "RATE_LIMITED" : "ERROR";
-          openRouterSlot.lastErrorMessage = `OpenRouter HTTP ${resp.status}: ${detail}`;
-          errors.push(`OpenRouter failed (${resp.status}): ${detail}`);
+        } catch (err) {
+          if (errors.length < 6) errors.push(`Groq (${model}) error: ${err?.message ?? "Network error"}`);
+          break;
         }
-      } catch (err) {
-        errors.push(`OpenRouter error: ${err?.message ?? "Network error"}`);
       }
     }
 
-    // 2. SECONDARY FALLBACK: Google Gemini (single fallback attempt)
+    // 2. OPENROUTER (32 multi-vendor & free fallback models)
+    if (openRouterSlot) {
+      let outageCount = 0;
+      let skipPaid = false;
+      for (const model of uniq(openRouterModels)) {
+        if (skipPaid && !model.endsWith(":free") && model !== "openrouter/free") continue;
+        try {
+          const resp = await this.fetchImpl("https://openrouter.ai/api/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${openRouterSlot.rawPrivateKey}`,
+              "Content-Type": "application/json",
+              "HTTP-Referer": "https://englishedge.school",
+              "X-Title": "English Edge School App",
+            },
+            body: JSON.stringify({
+              model,
+              messages,
+              max_tokens: Math.min(Math.max(100, Number(maxTokens) || 900), 2500),
+              temperature: Math.min(Math.max(0, Number(temperature) ?? 0.4), 1.5),
+              ...(jsonObjectMode ? { response_format: { type: "json_object" } } : {}),
+            }),
+          });
+          const bodyText = await resp.text();
+          if (resp.ok) {
+            const parsed = JSON.parse(bodyText);
+            const content = stripThink(parsed?.choices?.[0]?.message?.content);
+            if (content) {
+              openRouterSlot.status = "ACTIVE";
+              openRouterSlot.lastTestedAt = nowFormatted();
+              openRouterSlot.lastErrorMessage = "";
+              this.featureTestResults.set("OPENROUTER", "PASS");
+              this._saveVaultToDisk();
+              return { ok: true, status: 200, text: content, provider: `OpenRouter (${model})` };
+            }
+          } else {
+            const detail = extractSafeErrorDetail(bodyText) || `HTTP ${resp.status}`;
+            if (errors.length < 6) errors.push(`OpenRouter (${model}) HTTP ${resp.status}: ${detail}`);
+            if (resp.status === 401 || resp.status === 403) {
+              openRouterSlot.status = "INVALID";
+              openRouterSlot.lastErrorMessage = `OpenRouter HTTP ${resp.status}: ${detail}`;
+              break;
+            }
+            if (resp.status === 402) {
+              skipPaid = true;
+            } else if (resp.status >= 500) {
+              outageCount += 1;
+              if (outageCount >= 3) break;
+            }
+          }
+        } catch (err) {
+          if (errors.length < 6) errors.push(`OpenRouter (${model}) error: ${err?.message ?? "Network error"}`);
+          break;
+        }
+      }
+    }
+
+    // 3. GOOGLE GEMINI (4 fallback models)
     if (geminiSlot) {
-      const model = this.defaultModels.GEMINI;
       const flattenedPrompt = (Array.isArray(messages) ? messages : [])
         .map((m) => `${String(m.role || "user").toUpperCase()}:\n${m.content}`)
         .join("\n\n");
-      try {
-        const resp = await this.fetchImpl(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiSlot.rawPrivateKey)}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [{ role: "user", parts: [{ text: flattenedPrompt }] }],
-              generationConfig: {
-                temperature: jsonObjectMode ? 0.2 : 0.5,
-                maxOutputTokens: 1200,
-                ...(jsonObjectMode ? { responseMimeType: "application/json" } : {}),
-              },
-            }),
-          },
-        );
-        const bodyText = await resp.text();
-        if (resp.ok) {
-          const parsed = JSON.parse(bodyText);
-          const parts = parsed?.candidates?.[0]?.content?.parts ?? [];
-          const content = parts.map((p) => p?.text ?? "").join("").trim();
-          if (content) {
-            geminiSlot.status = "ACTIVE";
-            geminiSlot.lastTestedAt = nowFormatted();
-            geminiSlot.lastErrorMessage = "";
-            this.featureTestResults.set("GEMINI", "PASS");
-            this._saveVaultToDisk();
-            return { ok: true, status: 200, text: content, provider: `Gemini (${model})` };
+      let outageCount = 0;
+      for (const model of uniq(geminiModels)) {
+        try {
+          const resp = await this.fetchImpl(
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiSlot.rawPrivateKey)}`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                contents: [{ role: "user", parts: [{ text: flattenedPrompt }] }],
+                generationConfig: {
+                  temperature: jsonObjectMode ? 0.2 : 0.5,
+                  maxOutputTokens: 1200,
+                  ...(jsonObjectMode ? { responseMimeType: "application/json" } : {}),
+                },
+              }),
+            },
+          );
+          const bodyText = await resp.text();
+          if (resp.ok) {
+            const parsed = JSON.parse(bodyText);
+            const parts = parsed?.candidates?.[0]?.content?.parts ?? [];
+            const content = stripThink(parts.map((p) => p?.text ?? "").join(""));
+            if (content) {
+              geminiSlot.status = "ACTIVE";
+              geminiSlot.lastTestedAt = nowFormatted();
+              geminiSlot.lastErrorMessage = "";
+              this.featureTestResults.set("GEMINI", "PASS");
+              this._saveVaultToDisk();
+              return { ok: true, status: 200, text: content, provider: `Gemini (${model})` };
+            }
+          } else {
+            const detail = extractSafeErrorDetail(bodyText) || `HTTP ${resp.status}`;
+            if (errors.length < 6) errors.push(`Gemini (${model}) HTTP ${resp.status}: ${detail}`);
+            if (resp.status === 401 || resp.status === 403) {
+              geminiSlot.status = "INVALID";
+              geminiSlot.lastErrorMessage = `Gemini HTTP ${resp.status}: ${detail}`;
+              break;
+            }
+            if (resp.status >= 500) {
+              outageCount += 1;
+              if (outageCount >= 3) break;
+            }
           }
-          errors.push("Gemini returned empty content.");
-        } else {
-          const detail = extractSafeErrorDetail(bodyText) || `HTTP ${resp.status}`;
-          geminiSlot.status = resp.status === 401 || resp.status === 403 ? "INVALID" : resp.status === 429 ? "RATE_LIMITED" : "ERROR";
-          geminiSlot.lastErrorMessage = `Gemini HTTP ${resp.status}: ${detail}`;
-          errors.push(`Gemini failed (${resp.status}): ${detail}`);
+        } catch (err) {
+          if (errors.length < 6) errors.push(`Gemini (${model}) error: ${err?.message ?? "Network error"}`);
+          break;
         }
-      } catch (err) {
-        errors.push(`Gemini error: ${err?.message ?? "Network error"}`);
       }
     }
 
-    // 3. Direct OpenAI (only if explicitly configured and OpenRouter/Gemini didn't answer)
-    if (!openRouterSlot && openAiSlot) {
-      const model = this.defaultModels.OPENAI;
-      try {
-        const resp = await this.fetchImpl("https://api.openai.com/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${openAiSlot.rawPrivateKey}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            model,
-            messages,
-            max_tokens: Math.min(Math.max(100, Number(maxTokens) || 900), 2500),
-          }),
-        });
-        const bodyText = await resp.text();
-        if (resp.ok) {
-          const parsed = JSON.parse(bodyText);
-          const content = String(parsed?.choices?.[0]?.message?.content ?? "").trim();
-          if (content) {
-            openAiSlot.status = "ACTIVE";
-            this.featureTestResults.set("OPENAI", "PASS");
-            this._saveVaultToDisk();
-            return { ok: true, status: 200, text: content, provider: `OpenAI (${model})` };
+    // 4. DIRECT OPENAI (2 fallback models)
+    if (openAiSlot) {
+      for (const model of uniq(openAiModels)) {
+        try {
+          const resp = await this.fetchImpl("https://api.openai.com/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${openAiSlot.rawPrivateKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              model,
+              messages,
+              max_tokens: Math.min(Math.max(100, Number(maxTokens) || 900), 2500),
+            }),
+          });
+          const bodyText = await resp.text();
+          if (resp.ok) {
+            const parsed = JSON.parse(bodyText);
+            const content = stripThink(parsed?.choices?.[0]?.message?.content);
+            if (content) {
+              openAiSlot.status = "ACTIVE";
+              this.featureTestResults.set("OPENAI", "PASS");
+              this._saveVaultToDisk();
+              return { ok: true, status: 200, text: content, provider: `OpenAI (${model})` };
+            }
+          } else if (errors.length < 6) {
+            errors.push(`OpenAI (${model}) HTTP ${resp.status}`);
           }
-        } else {
-          errors.push(`OpenAI failed (${resp.status})`);
+        } catch (err) {
+          if (errors.length < 6) errors.push(`OpenAI (${model}) error: ${err?.message ?? "Network error"}`);
+          break;
         }
-      } catch (err) {
-        errors.push(`OpenAI error: ${err?.message ?? "Network error"}`);
       }
     }
 

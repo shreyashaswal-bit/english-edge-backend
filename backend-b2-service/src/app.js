@@ -280,9 +280,30 @@ export function createApp(config, overrides = {}) {
       region: config.b2.region,
       b2Configured: b2.isConfigured,
       signingSecretConfigured: Boolean(config.auth?.isConfigured),
+      supabaseConfigured: Boolean(config.supabase?.isConfigured),
+      tokenAlgorithm: "HS256",
       fcmConfigured: Boolean(config.fcm?.isConfigured),
     });
   });
+
+  function logSafeAuthExchange({ route, status, code, tokenIssued, algorithm = "HS256", role = "" }) {
+    const entry = {
+      event: "auth_exchange",
+      route,
+      status,
+      code,
+      tokenIssued: Boolean(tokenIssued),
+      algorithm,
+      role,
+    };
+    if (status >= 500) {
+      console.error("[EnglishEdgeAuth]", JSON.stringify(entry));
+    } else if (status >= 400) {
+      console.warn("[EnglishEdgeAuth]", JSON.stringify(entry));
+    } else {
+      console.info("[EnglishEdgeAuth]", JSON.stringify(entry));
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // Existing Supabase Auth Bridge (Custom Staff + Student Admission Number Auth)
@@ -292,11 +313,27 @@ export function createApp(config, overrides = {}) {
       const identifier = String(req.body?.identifier ?? req.body?.email ?? req.body?.staff_code ?? "").trim();
       const password = String(req.body?.password ?? "");
       if (!identifier || !password) {
+        logSafeAuthExchange({
+          route: "/api/auth/staff-login",
+          status: 400,
+          code: "MISSING_CREDENTIALS",
+          tokenIssued: false,
+        });
         return res.status(400).json({ code: "MISSING_CREDENTIALS", message: "Identifier and password are required." });
       }
       const verified = await supabase.verifyStaffCredentials(identifier, password);
       if (!verified.ok) {
-        return res.status(verified.status).json({ code: "INVALID_CREDENTIALS", message: verified.message });
+        const errCode = verified.code ?? "INVALID_CREDENTIALS";
+        logSafeAuthExchange({
+          route: "/api/auth/staff-login",
+          status: verified.status,
+          code: errCode,
+          tokenIssued: false,
+        });
+        return res.status(verified.status).json({
+          code: errCode,
+          message: verified.message,
+        });
       }
       const signed = signEdgeSessionToken(
         {
@@ -309,17 +346,122 @@ export function createApp(config, overrides = {}) {
         DEFAULT_STAFF_TTL_SEC,
         nowEpochSec(),
       );
+      logSafeAuthExchange({
+        route: "/api/auth/staff-login",
+        status: 200,
+        code: "TOKEN_ISSUED",
+        tokenIssued: Boolean(signed.token),
+        algorithm: "HS256",
+        role: verified.staff.role,
+      });
       return res.json({
         token: signed.token,
-        token_type: "edge_staff",
+        token_type: "Bearer",
+        session_scope: "edge_staff",
+        algorithm: "HS256",
         expires_at: signed.expiresAt,
         expires_in: signed.expiresIn,
         user: verified.staff,
       });
     } catch (err) {
-      return res.status(err?.status ?? 500).json({
-        code: err?.code ?? "AUTH_ERROR",
+      const status = err?.status ?? 500;
+      const code = err?.code ?? "AUTH_ERROR";
+      logSafeAuthExchange({
+        route: "/api/auth/staff-login",
+        status,
+        code,
+        tokenIssued: false,
+      });
+      return res.status(status).json({
+        code,
         message: err?.message ?? "Staff authentication failed.",
+      });
+    }
+  });
+
+  // Dedicated server-side Supabase Auth access-token exchange bridge:
+  // Validates Supabase Auth token against Supabase (/auth/v1/user with service_role),
+  // resolves authoritative public.staff record via auth_user_id UUID (or fallback mapping),
+  // verifies is_active=true & authorized staff role, and mints a backend HS256 token.
+  app.post("/api/auth/supabase-exchange", async (req, res) => {
+    try {
+      const authHeader = String(req.headers?.authorization ?? "").trim();
+      const headerToken = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+      const supabaseAccessToken = String(
+        req.body?.supabase_access_token ?? req.body?.access_token ?? headerToken ?? "",
+      ).trim();
+
+      if (!supabaseAccessToken) {
+        logSafeAuthExchange({
+          route: "/api/auth/supabase-exchange",
+          status: 400,
+          code: "MISSING_SUPABASE_TOKEN",
+          tokenIssued: false,
+        });
+        return res.status(400).json({
+          code: "MISSING_SUPABASE_TOKEN",
+          message: "supabase_access_token is required.",
+        });
+      }
+
+      const verified = await supabase.verifySupabaseAccessTokenAndResolveStaff(supabaseAccessToken);
+      if (!verified.ok) {
+        const errCode = verified.code ?? "SUPABASE_EXCHANGE_DENIED";
+        logSafeAuthExchange({
+          route: "/api/auth/supabase-exchange",
+          status: verified.status,
+          code: errCode,
+          tokenIssued: false,
+        });
+        return res.status(verified.status).json({
+          code: errCode,
+          message: verified.message,
+        });
+      }
+
+      const signed = signEdgeSessionToken(
+        {
+          sub: verified.staff.id,
+          role: verified.staff.role,
+          email: verified.staff.email,
+          staff_code: verified.staff.staff_code,
+        },
+        config.auth.signingSecret,
+        DEFAULT_STAFF_TTL_SEC,
+        nowEpochSec(),
+      );
+
+      logSafeAuthExchange({
+        route: "/api/auth/supabase-exchange",
+        status: 200,
+        code: "TOKEN_ISSUED",
+        tokenIssued: Boolean(signed.token),
+        algorithm: "HS256",
+        role: verified.staff.role,
+      });
+
+      return res.json({
+        token: signed.token,
+        token_type: "Bearer",
+        session_scope: "edge_staff",
+        algorithm: "HS256",
+        expires_at: signed.expiresAt,
+        expires_in: signed.expiresIn,
+        mapping_source: verified.mappingSource,
+        user: verified.staff,
+      });
+    } catch (err) {
+      const status = err?.status ?? 500;
+      const code = err?.code ?? "AUTH_ERROR";
+      logSafeAuthExchange({
+        route: "/api/auth/supabase-exchange",
+        status,
+        code,
+        tokenIssued: false,
+      });
+      return res.status(status).json({
+        code,
+        message: err?.message ?? "Supabase staff token exchange failed.",
       });
     }
   });
@@ -329,11 +471,27 @@ export function createApp(config, overrides = {}) {
       const admissionNumber = String(req.body?.admission_number ?? "").trim().toUpperCase();
       const password = String(req.body?.password ?? "");
       if (!admissionNumber || !password) {
+        logSafeAuthExchange({
+          route: "/api/auth/student-login",
+          status: 400,
+          code: "MISSING_CREDENTIALS",
+          tokenIssued: false,
+        });
         return res.status(400).json({ code: "MISSING_CREDENTIALS", message: "Admission number and password are required." });
       }
       const verified = await supabase.authenticateStudent(admissionNumber, password);
       if (!verified.ok) {
-        return res.status(verified.status).json({ code: "INVALID_STUDENT_CREDENTIALS", message: verified.message });
+        const errCode = verified.code ?? "INVALID_STUDENT_CREDENTIALS";
+        logSafeAuthExchange({
+          route: "/api/auth/student-login",
+          status: verified.status,
+          code: errCode,
+          tokenIssued: false,
+        });
+        return res.status(verified.status).json({
+          code: errCode,
+          message: verified.message,
+        });
       }
       const signed = signEdgeSessionToken(
         {
@@ -345,16 +503,34 @@ export function createApp(config, overrides = {}) {
         DEFAULT_STUDENT_TTL_SEC,
         nowEpochSec(),
       );
+      logSafeAuthExchange({
+        route: "/api/auth/student-login",
+        status: 200,
+        code: "TOKEN_ISSUED",
+        tokenIssued: Boolean(signed.token),
+        algorithm: "HS256",
+        role: "STUDENT",
+      });
       return res.json({
         token: signed.token,
-        token_type: "edge_student",
+        token_type: "Bearer",
+        session_scope: "edge_student",
+        algorithm: "HS256",
         expires_at: signed.expiresAt,
         expires_in: signed.expiresIn,
         user: { ...verified.student, role: "STUDENT" },
       });
     } catch (err) {
-      return res.status(err?.status ?? 500).json({
-        code: err?.code ?? "AUTH_ERROR",
+      const status = err?.status ?? 500;
+      const code = err?.code ?? "AUTH_ERROR";
+      logSafeAuthExchange({
+        route: "/api/auth/student-login",
+        status,
+        code,
+        tokenIssued: false,
+      });
+      return res.status(status).json({
+        code,
         message: err?.message ?? "Student authentication failed.",
       });
     }
@@ -364,6 +540,12 @@ export function createApp(config, overrides = {}) {
     try {
       const auth = await supabase.authenticateRequest(req);
       if (!auth.ok) {
+        logSafeAuthExchange({
+          route: "/api/auth/refresh",
+          status: auth.status,
+          code: auth.code ?? "REFRESH_DENIED",
+          tokenIssued: false,
+        });
         return res.status(auth.status).json({ code: auth.code, message: auth.message });
       }
       if (auth.actorType === "STAFF") {
@@ -378,9 +560,19 @@ export function createApp(config, overrides = {}) {
           DEFAULT_STAFF_TTL_SEC,
           nowEpochSec(),
         );
+        logSafeAuthExchange({
+          route: "/api/auth/refresh",
+          status: 200,
+          code: "TOKEN_REFRESHED",
+          tokenIssued: Boolean(signed.token),
+          algorithm: "HS256",
+          role: auth.staff.role,
+        });
         return res.json({
           token: signed.token,
-          token_type: "edge_staff",
+          token_type: "Bearer",
+          session_scope: "edge_staff",
+          algorithm: "HS256",
           expires_at: signed.expiresAt,
           expires_in: signed.expiresIn,
           user: auth.staff,
@@ -396,16 +588,34 @@ export function createApp(config, overrides = {}) {
         DEFAULT_STUDENT_TTL_SEC,
         nowEpochSec(),
       );
+      logSafeAuthExchange({
+        route: "/api/auth/refresh",
+        status: 200,
+        code: "TOKEN_REFRESHED",
+        tokenIssued: Boolean(signed.token),
+        algorithm: "HS256",
+        role: "STUDENT",
+      });
       return res.json({
         token: signed.token,
-        token_type: "edge_student",
+        token_type: "Bearer",
+        session_scope: "edge_student",
+        algorithm: "HS256",
         expires_at: signed.expiresAt,
         expires_in: signed.expiresIn,
         user: { ...auth.student, role: "STUDENT" },
       });
     } catch (err) {
-      return res.status(err?.status ?? 500).json({
-        code: err?.code ?? "REFRESH_ERROR",
+      const status = err?.status ?? 500;
+      const code = err?.code ?? "REFRESH_ERROR";
+      logSafeAuthExchange({
+        route: "/api/auth/refresh",
+        status,
+        code,
+        tokenIssued: false,
+      });
+      return res.status(status).json({
+        code,
         message: err?.message ?? "Session refresh failed.",
       });
     }
